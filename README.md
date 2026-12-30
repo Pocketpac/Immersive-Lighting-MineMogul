@@ -4,9 +4,9 @@ Immersive Lighting brings real-time colored lighting and shadows to MineMogul. L
 
 ## Download and install
 
-The prebuilt BepInEx ZIP is distributed on Nexus Mods. The current source version is **0.8.25**.
+[Download Immersive Lighting 0.8.25 from Nexus Mods](https://www.nexusmods.com/minemogul/mods/153?tab=files). The [mod page](https://www.nexusmods.com/minemogul/mods/153) includes screenshot comparisons.
 
-1. Install BepInEx 5 for Mono x64 in your Windows MineMogul installation.
+1. Install [BepInEx 5 for Mono x64](https://github.com/BepInEx/BepInEx/releases/tag/v5.4.23.5) in your Windows MineMogul installation.
 2. Extract the version 0.8.25 ZIP into the MineMogul folder beside `MineMogul.exe`. It installs `BepInEx/plugins/MineScreenLighting.dll`.
 3. Launch MineMogul. Press **F8** to switch Immersive Lighting on or off. A brief on-screen message shows which mode is active.
 
