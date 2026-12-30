@@ -9,7 +9,7 @@ using UnityEngine.Rendering;
 using UnityEngine.SceneManagement;
 using UnityEngine.UI;
 
-[BepInPlugin("local.minemogul.screenlighting", "Immersive Lighting", "0.8.25")]
+[BepInPlugin("local.minemogul.screenlighting", "Immersive Lighting", "0.8.28")]
 public sealed class MineScreenLighting : BaseUnityPlugin
 {
     private static ConfigEntry<bool> effectEnabled;
@@ -82,6 +82,14 @@ public sealed class MineScreenLighting : BaseUnityPlugin
         public bool Processing;
 
         public readonly List<Renderer> AnimatedLiquid = new List<Renderer>();
+        public readonly List<CastingSurface> CastingSurfaces = new List<CastingSurface>();
+    }
+
+    private sealed class CastingSurface
+    {
+        public Renderer Renderer;
+        public bool IsPool;
+        public Light Light;
     }
     private MeshRenderer[] rendererScan;
     private int rendererScanIndex;
@@ -1197,6 +1205,7 @@ public sealed class MineScreenLighting : BaseUnityPlugin
             furnaceFrames.Add(plane, frame);
             var building = furnace.GetComponentInParent<BuildingObject>();
             var root = building ? building.transform : furnace.transform;
+            bool casting = furnace is CastingFurnace;
             foreach (var renderer in root.GetComponentsInChildren<Renderer>(true))
             {
                 if (renderer.transform.IsChildOf(plane)) continue;
@@ -1206,14 +1215,17 @@ public sealed class MineScreenLighting : BaseUnityPlugin
                     && !name.Contains("pour") && !name.Contains("lava")) continue;
                 frame.AnimatedLiquid.Add(renderer);
                 liquidRenderers.Add(renderer);
+                if (!casting || !material || !material.name.StartsWith("MoltenMetal", System.StringComparison.Ordinal)) continue;
+                var meshFilter = renderer.GetComponent<MeshFilter>();
+                var mesh = meshFilter ? meshFilter.sharedMesh : null;
+                if (!mesh) continue;
+                if (mesh.name == "Plane" || mesh.name == "CastingFurnace_Metal")
+                    frame.CastingSurfaces.Add(new CastingSurface { Renderer = renderer, IsPool = mesh.name == "Plane" });
             }
+            if (!frame.CastingSurfaces.Exists(surface => surface.IsPool)) frame.CastingSurfaces.Clear();
         }
         frame.Processing = processing;
-        if (!processing)
-        {
-            Light fill;
-            if (furnaceLights.TryGetValue(plane, out fill) && fill) fill.enabled = false;
-        }
+        if (!processing) DisableFurnaceGlow(plane, frame);
     }
 
     private void LateUpdate()
@@ -1236,6 +1248,20 @@ public sealed class MineScreenLighting : BaseUnityPlugin
             if (renderer) liquidRenderers.Add(renderer);
         }
 
+        bool enabled = lightingEnabled && bounceEnabled.Value && playerCamera
+            && plane.gameObject.activeInHierarchy && frame.Processing;
+        if (!enabled)
+        {
+            DisableFurnaceGlow(plane, frame);
+            return;
+        }
+
+        if (frame.CastingSurfaces.Count > 0)
+        {
+            UpdateCastingSurfaces(frame);
+            return;
+        }
+
         Light fill;
         furnaceLights.TryGetValue(plane, out fill);
         Renderer animated = null;
@@ -1245,16 +1271,6 @@ public sealed class MineScreenLighting : BaseUnityPlugin
             animated = candidate;
             break;
         }
-        bool processing = frame.Processing;
-        bool enabled = lightingEnabled && bounceEnabled.Value && playerCamera
-            && plane.gameObject.activeInHierarchy
-            && processing;
-        if (!enabled)
-        {
-            if (fill && fill.enabled) fill.enabled = false;
-            return;
-        }
-
         if (!fill)
         {
             fill = CreateFillLight();
@@ -1264,7 +1280,57 @@ public sealed class MineScreenLighting : BaseUnityPlugin
         }
 
         if (animated) renderer = animated;
-        Color color = new Color(1f, 0.31f, 0.07f);
+        var liquidPosition = animated ? animated.bounds.center : plane.position;
+        fill.transform.position = liquidPosition + Vector3.up * 0.75f;
+        bool castShadows = furnaceShadows.Value;
+        fill.cullingMask = EmitterLightMask(castShadows);
+        ConfigureEmitterShadows(fill, castShadows);
+        fill.color = FurnaceGlowColor(renderer);
+        fill.intensity = 1.6f;
+        fill.enabled = true;
+    }
+
+    private void UpdateCastingSurfaces(FurnaceFrame frame)
+    {
+        bool troughLit = false;
+        bool castShadows = furnaceShadows.Value;
+        foreach (var surface in frame.CastingSurfaces)
+        {
+            var renderer = surface.Renderer;
+            var fill = surface.Light;
+            if (!renderer || !renderer.enabled || !renderer.gameObject.activeInHierarchy || (!surface.IsPool && troughLit))
+            {
+                if (fill && fill.enabled) fill.enabled = false;
+                continue;
+            }
+
+            if (!surface.IsPool) troughLit = true;
+            if (!fill)
+            {
+                surface.Light = fill = CreateFillLight();
+                ownedFurnaceLights.Add(fill);
+                fill.name = surface.IsPool ? "Immersive Lighting - Casting Pool" : "Immersive Lighting - Pour Trough";
+                fill.range = surface.IsPool ? 3.8f : 2.6f;
+                fill.intensity = surface.IsPool ? 1.25f : 0.75f;
+                fill.shadowNearPlane = 0.055f;
+            }
+
+            var bounds = renderer.bounds;
+            float height = surface.IsPool ? 0.42f : bounds.extents.y + 0.13f;
+            var position = bounds.center + Vector3.up * height;
+            if (fill.transform.position != position) fill.transform.position = position;
+            var mask = EmitterLightMask(castShadows);
+            if (fill.cullingMask != mask) fill.cullingMask = mask;
+            ConfigureEmitterShadows(fill, castShadows);
+            if (castShadows && fill.shadowCustomResolution != 128) fill.shadowCustomResolution = 128;
+            var color = FurnaceGlowColor(renderer);
+            if (fill.color != color) fill.color = color;
+            if (!fill.enabled) fill.enabled = true;
+        }
+    }
+
+    private static Color FurnaceGlowColor(Renderer renderer)
+    {
         if (renderer)
         {
             var material = renderer.sharedMaterial;
@@ -1272,19 +1338,18 @@ public sealed class MineScreenLighting : BaseUnityPlugin
             {
                 bool hot;
                 var sampled = EmitterColor(material, renderer.name, out hot);
-                if (sampled.maxColorComponent >= 0.35f)
-                    color = sampled / Mathf.Max(1f, sampled.maxColorComponent);
+                if (sampled.maxColorComponent >= 0.35f) return sampled / Mathf.Max(1f, sampled.maxColorComponent);
             }
         }
+        return new Color(1f, 0.31f, 0.07f);
+    }
 
-        var liquidPosition = animated ? animated.bounds.center : plane.position;
-        fill.transform.position = liquidPosition + Vector3.up * (processing ? 0.75f : 0.35f);
-        bool castShadows = furnaceShadows.Value;
-        fill.cullingMask = EmitterLightMask(castShadows);
-        ConfigureEmitterShadows(fill, castShadows);
-        fill.color = color;
-        fill.intensity = 1.6f;
-        fill.enabled = true;
+    private void DisableFurnaceGlow(Transform plane, FurnaceFrame frame)
+    {
+        Light fill;
+        if (furnaceLights.TryGetValue(plane, out fill) && fill && fill.enabled) fill.enabled = false;
+        foreach (var surface in frame.CastingSurfaces)
+            if (surface.Light && surface.Light.enabled) surface.Light.enabled = false;
     }
 
     private static IEnumerator TrackPour(Component furnace, Transform plane, IEnumerator original)
@@ -1359,10 +1424,10 @@ public sealed class MineScreenLighting : BaseUnityPlugin
             foreach (var entry in liveLiquids)
             {
                 if (!entry.Key) removedLiquids.Add(entry.Key);
-                Light fill;
+                FurnaceFrame frame;
                 if ((!entry.Key || !entry.Key.gameObject.activeInHierarchy)
-                    && furnaceLights.TryGetValue(entry.Key, out fill) && fill)
-                    fill.enabled = false;
+                    && furnaceFrames.TryGetValue(entry.Key, out frame))
+                    DisableFurnaceGlow(entry.Key, frame);
             }
             foreach (var plane in removedLiquids)
             {
@@ -1372,6 +1437,13 @@ public sealed class MineScreenLighting : BaseUnityPlugin
                 if (furnaceFrames.TryGetValue(plane, out frame))
                 {
                     foreach (var renderer in frame.AnimatedLiquid) liquidRenderers.Remove(renderer);
+                    foreach (var surface in frame.CastingSurfaces)
+                    {
+                        var light = surface.Light;
+                        if (!light) continue;
+                        ownedFurnaceLights.Remove(light);
+                        Destroy(light.gameObject);
+                    }
                     furnaceFrames.Remove(plane);
                 }
                 Light fill;
