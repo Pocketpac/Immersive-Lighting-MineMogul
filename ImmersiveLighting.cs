@@ -9,7 +9,7 @@ using UnityEngine.Rendering;
 using UnityEngine.SceneManagement;
 using UnityEngine.UI;
 
-[BepInPlugin("local.minemogul.screenlighting", "Immersive Lighting", "0.8.14")]
+[BepInPlugin("local.minemogul.screenlighting", "Immersive Lighting", "0.8.25")]
 public sealed class MineScreenLighting : BaseUnityPlugin
 {
     private static ConfigEntry<bool> effectEnabled;
@@ -26,6 +26,15 @@ public sealed class MineScreenLighting : BaseUnityPlugin
     private readonly List<BoxCollider> waterVolumes = new List<BoxCollider>();
     private bool waterVolumesDirty = true;
     private const float MaxBounceRange = 2.8f;
+    private ConfigEntry<bool> smoothConveyorAmbient;
+    private bool conveyorProbesDirty = true;
+    private const int ConveyorProbeChunkSize = 12;
+    private const int ConveyorProbeGridSize = 16;
+    private readonly HashSet<BuildingObject> conveyorProbeBuildings = new HashSet<BuildingObject>();
+    private readonly Dictionary<MeshRenderer, GameObject> originalConveyorProbes = new Dictionary<MeshRenderer, GameObject>();
+    private readonly Dictionary<Vector3Int, LightProbeProxyVolume> conveyorProbeVolumes = new Dictionary<Vector3Int, LightProbeProxyVolume>();
+    private readonly List<MeshRenderer> removedConveyorRenderers = new List<MeshRenderer>();
+    private readonly List<Material> conveyorMaterials = new List<Material>();
     private static Camera playerCamera;
     private float nextUpdate;
     private PlayerController activePlayer;
@@ -40,6 +49,33 @@ public sealed class MineScreenLighting : BaseUnityPlugin
     private readonly HashSet<Renderer> liquidRenderers = new HashSet<Renderer>();
     private readonly HashSet<Light> ownedFurnaceLights = new HashSet<Light>();
     private readonly Dictionary<Transform, FurnaceFrame> furnaceFrames = new Dictionary<Transform, FurnaceFrame>();
+    private ConfigEntry<float> mushroomStrength;
+    private ConfigEntry<float> caveGlowStrength;
+    private ConfigEntry<float> skylightStrength;
+    private readonly Dictionary<MeshRenderer, CaveGlowSource> caveGlowSources = new Dictionary<MeshRenderer, CaveGlowSource>();
+    private readonly Dictionary<Material, Color> caveGlowColors = new Dictionary<Material, Color>();
+    private readonly Dictionary<Light, Light> skylights = new Dictionary<Light, Light>();
+    private readonly HashSet<Light> ownedNaturalLights = new HashSet<Light>();
+    private readonly Plane[] caveGlowViewPlanes = new Plane[6];
+    private readonly List<MeshRenderer> removedCaveGlowSources = new List<MeshRenderer>();
+    private bool skylightsDirty = true;
+    private const float SkylightIntensityScale = 1.75f;
+    private const float DeepSkylightIntensityScale = 4.10f;
+    private const float BerryMaxRangeScale = 1.17f;
+
+    private enum CaveGlowKind
+    {
+        Mushroom,
+        Berry,
+        Diamond
+    }
+
+    private sealed class CaveGlowSource
+    {
+        public CaveGlowKind Kind;
+        public Color Color;
+        public Light Fill;
+    }
 
     private sealed class FurnaceFrame
     {
@@ -126,103 +162,6 @@ public sealed class MineScreenLighting : BaseUnityPlugin
         public LightRenderMode RenderMode;
     }
 
-    private enum BenchmarkMode
-    {
-        Normal, Off, Full, Indicators, Emissive, Bounce, Lamps, Post
-    }
-
-    private static BenchmarkMode benchmark;
-    private static readonly BenchmarkMode[] BenchmarkSteps =
-    {
-        BenchmarkMode.Off, BenchmarkMode.Full, BenchmarkMode.Indicators, BenchmarkMode.Emissive,
-        BenchmarkMode.Bounce, BenchmarkMode.Lamps, BenchmarkMode.Post, BenchmarkMode.Off
-    };
-    private readonly List<float> frameTimes = new List<float>();
-    private ConfigEntry<KeyCode> benchmarkKey;
-    private int benchmarkStep;
-    private float phaseStarted;
-    private double emitterCpuMs;
-    private int emitterCpuFrames;
-    private int peakIndicators;
-    private int peakEmission;
-    private int peakBounce;
-    private int peakLamps;
-
-    private static bool Allows(BenchmarkMode group)
-    {
-        if (benchmark == BenchmarkMode.Normal) return lightingEnabled;
-        return benchmark == BenchmarkMode.Full || benchmark == group;
-    }
-
-    private void TickBenchmark()
-    {
-        if (benchmarkKey.Value != KeyCode.None && Input.GetKeyDown(benchmarkKey.Value))
-        {
-            if (benchmark != BenchmarkMode.Normal)
-            {
-                FinishBenchmark("Benchmark canceled");
-                return;
-            }
-            if (!playerCamera || !activePlayer)
-            {
-                ShowToggleNotice("Load a mine before benchmarking");
-                return;
-            }
-            benchmarkStep = 0;
-            Logger.LogInfo("[Benchmark] Start. Each phase settles for 2 seconds, then measures 5 seconds. F8 state will be restored.");
-            BeginBenchmarkPhase();
-            return;
-        }
-        if (benchmark == BenchmarkMode.Normal) return;
-        if (!playerCamera || !activePlayer)
-        {
-            FinishBenchmark("Benchmark stopped: left mine");
-            return;
-        }
-
-        float elapsed = Time.unscaledTime - phaseStarted;
-        if (elapsed < 2f) return;
-        float frameMs = Time.unscaledDeltaTime * 1000f;
-        if (frameMs > 0f) frameTimes.Add(frameMs);
-        peakIndicators = Mathf.Max(peakIndicators, activeIndicators.Count);
-        peakEmission = Mathf.Max(peakEmission, glowingLights);
-        peakBounce = Mathf.Max(peakBounce, currentBounceLights);
-        peakLamps = Mathf.Max(peakLamps, adjustedLamps.Count);
-        if (elapsed < 7f || frameTimes.Count == 0) return;
-
-        frameTimes.Sort();
-        float median = frameTimes[frameTimes.Count / 2];
-        float slow = frameTimes[Mathf.CeilToInt(frameTimes.Count * 0.95f) - 1];
-        Logger.LogInfo(string.Format(System.Globalization.CultureInfo.InvariantCulture,
-            "[Benchmark] {0}/{1} {2}: median {3:F1} FPS ({4:F2} ms), p95 {5:F2} ms, frames {6}, emitter CPU avg {7:F3} ms, max active indicator/emissive/bounce/boosted lights {8}/{9}/{10}/{11}",
-            benchmarkStep + 1, BenchmarkSteps.Length, benchmark, 1000f / median, median, slow,
-            frameTimes.Count, emitterCpuMs / Mathf.Max(1, emitterCpuFrames), peakIndicators, peakEmission, peakBounce, peakLamps));
-        benchmarkStep++;
-        if (benchmarkStep == BenchmarkSteps.Length) FinishBenchmark("Benchmark complete");
-        else BeginBenchmarkPhase();
-    }
-
-    private int currentBounceLights;
-
-    private void BeginBenchmarkPhase()
-    {
-        benchmark = BenchmarkSteps[benchmarkStep];
-        phaseStarted = Time.unscaledTime;
-        nextUpdate = 0f;
-        frameTimes.Clear();
-        emitterCpuMs = 0;
-        emitterCpuFrames = peakIndicators = peakEmission = peakBounce = peakLamps = 0;
-        ShowToggleNotice("Benchmark " + (benchmarkStep + 1) + "/" + BenchmarkSteps.Length + ": " + benchmark);
-    }
-
-    private void FinishBenchmark(string message)
-    {
-        benchmark = BenchmarkMode.Normal;
-        nextUpdate = 0f;
-        ShowToggleNotice(message);
-        Logger.LogInfo("[Benchmark] " + message);
-    }
-
     private void Awake()
     {
         instance = this;
@@ -258,8 +197,19 @@ public sealed class MineScreenLighting : BaseUnityPlugin
             "Use a focused, shadow-casting beam for the player's mining light.");
         fullShadowDistance = Config.Bind("Lamp Shadows", "UseCameraViewDistance", true,
             "Extend real-time shadows to the game camera's far plane while lamp shadows are enabled.");
+        smoothConveyorAmbient = Config.Bind("Conveyor Lighting", "SmoothAmbient", true,
+            "Interpolate ambient light across conveyor surfaces to reduce seams between belt pieces.");
+        mushroomStrength = Config.Bind("Mushroom Glow", "Strength", 0.55f,
+            new ConfigDescription("Strength of the local colored light around glowing mushrooms.",
+                new AcceptableValueRange<float>(0f, 2f)));
+        caveGlowStrength = Config.Bind("Cave Glow", "Strength", 0.55f,
+            new ConfigDescription("Strength of the local colored light around glowing berries and diamond deposits.",
+                new AcceptableValueRange<float>(0f, 2f)));
+        skylightStrength = Config.Bind("Cave Skylights", "Strength", 0.55f,
+            new ConfigDescription("Strength of the shadow-casting daylight at baked cave openings.",
+                new AcceptableValueRange<float>(0f, 2f)));
         lampGain = Config.Bind("World Lamps", "IntensityMultiplier", 1.35f,
-            new ConfigDescription("Brightness multiplier for up to four nearby world lights.",
+            new ConfigDescription("Steady brightness multiplier for world lamps, independent of camera position.",
                 new AcceptableValueRange<float>(1f, 2f)));
         indicatorStrength = Config.Bind("Machine Indicators", "Strength", 1.6f,
             new ConfigDescription("Brightness of colored machine status lights.",
@@ -271,8 +221,6 @@ public sealed class MineScreenLighting : BaseUnityPlugin
         pixelIndicatorBudget = Config.Bind("Performance", "PixelIndicatorBudget", 4,
             new ConfigDescription("Number of nearby indicators to prioritize for per-pixel lighting. Others use vertex lighting. Use -1 for all per-pixel.",
                 new AcceptableValueRange<int>(-1, 32)));
-        benchmarkKey = Config.Bind("Performance", "BenchmarkKey", KeyCode.F9,
-            "Start or cancel the lighting benchmark. Stand still for about a minute.");
         animatedPlayerShadow = Config.Bind("Player Shadow", "AnimatedBody", true,
             "Replace the game's capsule shadow with an animated miner silhouette.");
         harmony = new Harmony("local.minemogul.screenlighting");
@@ -284,8 +232,7 @@ public sealed class MineScreenLighting : BaseUnityPlugin
 
     private void Update()
     {
-        TickBenchmark();
-        if (benchmark == BenchmarkMode.Normal && toggleKey.Value != KeyCode.None && Input.GetKeyDown(toggleKey.Value))
+        if (toggleKey.Value != KeyCode.None && Input.GetKeyDown(toggleKey.Value))
         {
             lightingEnabled = !lightingEnabled;
             nextUpdate = 0f;
@@ -294,15 +241,7 @@ public sealed class MineScreenLighting : BaseUnityPlugin
             Logger.LogInfo("Immersive Lighting " + (lightingEnabled ? "enabled." : "disabled."));
         }
         if (toggleCanvas && Time.unscaledTime >= noticeUntil) toggleCanvas.enabled = false;
-        if (benchmark != BenchmarkMode.Normal && Time.unscaledTime - phaseStarted >= 2f)
-        {
-            long start = System.Diagnostics.Stopwatch.GetTimestamp();
-            UpdateEmitterLights();
-            emitterCpuMs += (System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000.0
-                / System.Diagnostics.Stopwatch.Frequency;
-            emitterCpuFrames++;
-        }
-        else UpdateEmitterLights();
+        UpdateEmitterLights();
         if (Time.unscaledTime < nextUpdate) return;
         nextUpdate = Time.unscaledTime + 0.15f;
         if (!playerCamera || !playerCamera.isActiveAndEnabled)
@@ -312,18 +251,18 @@ public sealed class MineScreenLighting : BaseUnityPlugin
             reported = false;
         }
 
-        currentBounceLights = 0;
-        bool useBounce = Allows(BenchmarkMode.Bounce) && bounceEnabled.Value;
-        bool useLamps = Allows(BenchmarkMode.Lamps);
-        bool useSpotShadows = useLamps && lampShadows.Value;
-        bool usePointShadows = useLamps && pointLampShadows.Value;
-        bool useFlashlightShadows = useLamps && flashlightBeam && flashlightBeam.enabled;
-        bool useIndicatorShadows = Allows(BenchmarkMode.Indicators) && bounceEnabled.Value
+        bool useBounce = lightingEnabled && bounceEnabled.Value;
+        UpdateConveyorProbes(lightingEnabled && smoothConveyorAmbient.Value && playerCamera && activePlayer);
+        bool useSpotShadows = lightingEnabled && lampShadows.Value;
+        bool usePointShadows = lightingEnabled && pointLampShadows.Value;
+        bool useFlashlightShadows = lightingEnabled && flashlightBeam && flashlightBeam.enabled;
+        bool useIndicatorShadows = lightingEnabled && bounceEnabled.Value
             && indicatorShadows.Value && indicatorStrength.Value > 0f;
-        bool useFurnaceShadows = Allows(BenchmarkMode.Emissive) && bounceEnabled.Value && furnaceShadows.Value;
+        bool useFurnaceShadows = lightingEnabled && bounceEnabled.Value && furnaceShadows.Value;
+        bool useNaturalShadows = UpdateNaturalLights(lightingEnabled && playerCamera && activePlayer);
         UpdateShadowDistance(playerCamera && activePlayer && fullShadowDistance.Value
-            && (useSpotShadows || usePointShadows || useFlashlightShadows || useIndicatorShadows || useFurnaceShadows));
-        if ((!useBounce && !useLamps) || !playerCamera || !activePlayer)
+            && (useSpotShadows || usePointShadows || useFlashlightShadows || useIndicatorShadows || useFurnaceShadows || useNaturalShadows));
+        if (!lightingEnabled || !playerCamera || !activePlayer)
         {
             SetUnusedLights(0);
             ReleaseUnusedShadows(false, false);
@@ -332,34 +271,45 @@ public sealed class MineScreenLighting : BaseUnityPlugin
             return;
         }
 
-        var origin = playerCamera.transform.position;
-        var viewPlanes = GeometryUtility.CalculateFrustumPlanes(playerCamera);
-        float viewDistance = playerCamera.farClipPlane;
-        float viewDistanceSquared = viewDistance * viewDistance;
-        var playerOwner = activePlayer;
-        RestoreWorldLamps();
-
-        if (!useBounce && ((!lampShadows.Value && !pointLampShadows.Value) || !useLamps) && (!useLamps || lampGain.Value <= 1f))
+        float gain = lampGain.Value;
+        if (gain <= 1f && adjustedLamps.Count > 0) RestoreWorldLamps();
+        if (!useBounce && !useSpotShadows && !usePointShadows && gain <= 1f)
         {
             SetUnusedLights(0);
             ReleaseUnusedShadows(false, false);
             return;
         }
         ReleaseUnusedShadows(useSpotShadows, usePointShadows);
-        var sources = new KeyValuePair<Light, float>[4];
+        var origin = playerCamera.transform.position;
+        var viewPlanes = useBounce ? GeometryUtility.CalculateFrustumPlanes(playerCamera) : null;
+        float viewDistance = playerCamera.farClipPlane;
+        float viewDistanceSquared = viewDistance * viewDistance;
+        int scanFrame = Time.frameCount;
+        var sources = useBounce ? new KeyValuePair<Light, float>[4] : null;
         foreach (var lamp in FindObjectsByType<Light>(FindObjectsSortMode.None))
         {
-            if (lamp == flashlightBeam || System.Array.IndexOf(bounceLights, lamp) >= 0 || System.Array.IndexOf(emitterLights, lamp) >= 0 || ownedIndicators.Contains(lamp) || ownedFurnaceLights.Contains(lamp) || !lamp.isActiveAndEnabled
+            if (lamp == flashlightBeam || ownedNaturalLights.Contains(lamp) || System.Array.IndexOf(bounceLights, lamp) >= 0 || System.Array.IndexOf(emitterLights, lamp) >= 0 || ownedIndicators.Contains(lamp) || ownedFurnaceLights.Contains(lamp) || !lamp.isActiveAndEnabled
                 || lamp.intensity <= 0f || lamp.GetComponentInParent<PlayerController>() || (lamp.type != LightType.Point && lamp.type != LightType.Spot))
                 continue;
-            float distance = (lamp.transform.position - origin).sqrMagnitude;
             if ((lamp.type == LightType.Point ? usePointShadows : useSpotShadows)
                 && lamp.shadows == LightShadows.None && !shadowedLamps.ContainsKey(lamp))
                 ApplyWorldShadow(lamp);
-            if (distance > viewDistanceSquared || lamp.range < 1.5f) continue;
+            if (lamp.range < 1.5f) continue;
+
+            float original = GetOriginalLampIntensity(lamp);
+            if (gain > 1f)
+            {
+                float applied = original * gain;
+                if (!Mathf.Approximately(lamp.intensity, applied)) lamp.intensity = applied;
+                adjustedLamps[lamp] = new LampIntensity { Original = original, Applied = applied, ScanFrame = scanFrame };
+            }
+
+            if (!useBounce) continue;
+            float distance = (lamp.transform.position - origin).sqrMagnitude;
+            if (distance > viewDistanceSquared) continue;
             if (!GeometryUtility.TestPlanesAABB(viewPlanes,
                 new Bounds(lamp.transform.position, Vector3.one * lamp.range * 2f))) continue;
-            float score = distance / Mathf.Clamp(lamp.intensity * Mathf.Sqrt(lamp.range), 0.25f, 8f);
+            float score = distance / Mathf.Clamp(original * Mathf.Sqrt(lamp.range), 0.25f, 8f);
             for (int slot = 0; slot < sources.Length; slot++)
             {
                 if (sources[slot].Key && score >= sources[slot].Value) continue;
@@ -370,18 +320,7 @@ public sealed class MineScreenLighting : BaseUnityPlugin
             }
         }
 
-        if (useLamps && lampGain.Value > 1f)
-        {
-            foreach (var source in sources)
-            {
-                var lamp = source.Key;
-                if (!lamp) continue;
-                float original = lamp.intensity;
-                float applied = original * lampGain.Value;
-                lamp.intensity = applied;
-                adjustedLamps.Add(lamp, new LampIntensity { Original = original, Applied = applied });
-            }
-        }
+        RestoreUntrackedWorldLamps(scanFrame);
         if (!useBounce)
         {
             SetUnusedLights(0);
@@ -391,6 +330,7 @@ public sealed class MineScreenLighting : BaseUnityPlugin
         if (waterVolumesDirty) CacheWaterVolumes();
         int used = 0;
         int flashlightBounces = 0;
+        var playerOwner = activePlayer;
         Light worldFlashlight;
         Light viewFlashlight;
         var flashlight = GetFlashlight(playerOwner, out worldFlashlight, out viewFlashlight);
@@ -421,7 +361,6 @@ public sealed class MineScreenLighting : BaseUnityPlugin
                 AddLampBounce(lamp, (origin - lamp.transform.position).normalized, lamp.transform, 0.85f, ref used);
         }
 
-        currentBounceLights = used;
         SetUnusedLights(used);
         if (logToggleSample)
         {
@@ -561,13 +500,122 @@ public sealed class MineScreenLighting : BaseUnityPlugin
     private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
     {
         waterVolumesDirty = true;
+        conveyorProbesDirty = true;
+        skylightsDirty = true;
+        rendererScan = null;
+        nextEmitterScan = 0f;
         nextUpdate = 0f;
     }
 
     private void OnSceneUnloaded(Scene scene)
     {
         waterVolumesDirty = true;
+        ClearConveyorProbeVolumes();
+        ClearNaturalLights();
         nextUpdate = 0f;
+    }
+
+    [HarmonyPatch]
+    private static class ConveyorProbeChanges
+    {
+        private static IEnumerable<System.Reflection.MethodBase> TargetMethods()
+        {
+            yield return AccessTools.DeclaredMethod(typeof(ConveyorBelt), "OnEnable");
+            yield return AccessTools.DeclaredMethod(typeof(ConveyorBelt), "OnDisable");
+        }
+
+        private static void Postfix()
+        {
+            if (instance) instance.conveyorProbesDirty = true;
+        }
+    }
+
+    private void UpdateConveyorProbes(bool enabled)
+    {
+        if (!enabled)
+        {
+            if (conveyorProbeBuildings.Count > 0) RestoreConveyorProbes();
+            return;
+        }
+        if (!conveyorProbesDirty || !LightProbeProxyVolume.isFeatureSupported
+            || !GraphicsSettings.HasShaderDefine(BuiltinShaderDefine.UNITY_LIGHT_PROBE_PROXY_VOLUME)) return;
+        var probes = LightmapSettings.lightProbes;
+        if (!probes || probes.count == 0) return;
+        conveyorProbesDirty = false;
+
+        conveyorProbeBuildings.RemoveWhere(building => !building);
+        removedConveyorRenderers.Clear();
+        foreach (var entry in originalConveyorProbes)
+            if (!entry.Key) removedConveyorRenderers.Add(entry.Key);
+        foreach (var renderer in removedConveyorRenderers) originalConveyorProbes.Remove(renderer);
+
+        foreach (var belt in ConveyorBelt.AllConveyorBelts)
+        {
+            if (!belt || !belt.isActiveAndEnabled) continue;
+            var building = belt.GetComponentInParent<BuildingObject>();
+            if (!building || building.IsGhost || !conveyorProbeBuildings.Add(building)) continue;
+            foreach (var renderer in building.GetComponentsInChildren<MeshRenderer>())
+            {
+                if (!renderer.enabled || renderer.lightProbeUsage != LightProbeUsage.BlendProbes) continue;
+                conveyorMaterials.Clear();
+                renderer.GetSharedMaterials(conveyorMaterials);
+                foreach (var material in conveyorMaterials)
+                {
+                    if (!material || !material.shader || material.shader.name != "Custom/LitScrollingTexture") continue;
+                    var volume = GetConveyorProbeVolume(renderer.bounds.center);
+                    originalConveyorProbes.Add(renderer, renderer.lightProbeProxyVolumeOverride);
+                    renderer.lightProbeProxyVolumeOverride = volume.gameObject;
+                    renderer.lightProbeUsage = LightProbeUsage.UseProxyVolume;
+                    break;
+                }
+            }
+        }
+    }
+
+    private LightProbeProxyVolume GetConveyorProbeVolume(Vector3 position)
+    {
+        var cell = Vector3Int.FloorToInt(position / ConveyorProbeChunkSize);
+        LightProbeProxyVolume volume;
+        if (conveyorProbeVolumes.TryGetValue(cell, out volume) && volume) return volume;
+
+        // Overlap the volumes and align their sample points so belts crossing a volume boundary still match.
+        var node = new GameObject("Immersive Lighting - Conveyor Ambient");
+        node.transform.SetParent(transform, false);
+        node.transform.position = ((Vector3)cell + Vector3.one * 0.5f) * ConveyorProbeChunkSize;
+        volume = node.AddComponent<LightProbeProxyVolume>();
+        volume.boundingBoxMode = LightProbeProxyVolume.BoundingBoxMode.Custom;
+        volume.sizeCustom = Vector3.one * ConveyorProbeGridSize;
+        volume.resolutionMode = LightProbeProxyVolume.ResolutionMode.Custom;
+        volume.gridResolutionX = ConveyorProbeGridSize;
+        volume.gridResolutionY = ConveyorProbeGridSize;
+        volume.gridResolutionZ = ConveyorProbeGridSize;
+        volume.probePositionMode = LightProbeProxyVolume.ProbePositionMode.CellCenter;
+        volume.qualityMode = LightProbeProxyVolume.QualityMode.Low;
+        volume.dataFormat = LightProbeProxyVolume.DataFormat.HalfFloat;
+        volume.refreshMode = LightProbeProxyVolume.RefreshMode.Automatic;
+        conveyorProbeVolumes[cell] = volume;
+        return volume;
+    }
+
+    private void RestoreConveyorProbes()
+    {
+        foreach (var entry in originalConveyorProbes)
+        {
+            if (!entry.Key || entry.Key.lightProbeUsage != LightProbeUsage.UseProxyVolume) continue;
+            entry.Key.lightProbeProxyVolumeOverride = entry.Value;
+            entry.Key.lightProbeUsage = LightProbeUsage.BlendProbes;
+        }
+        originalConveyorProbes.Clear();
+        conveyorProbeBuildings.Clear();
+        conveyorProbesDirty = true;
+    }
+
+    private void ClearConveyorProbeVolumes()
+    {
+        RestoreConveyorProbes();
+        foreach (var volume in conveyorProbeVolumes.Values)
+            if (volume) Destroy(volume.gameObject);
+        conveyorProbeVolumes.Clear();
     }
 
     private void CacheWaterVolumes()
@@ -653,16 +701,18 @@ public sealed class MineScreenLighting : BaseUnityPlugin
     private void UpdateEmitterLights()
     {
         glowingLights = 0;
-        if (!Allows(BenchmarkMode.Emissive) || !bounceEnabled.Value)
+        if (!lightingEnabled || !bounceEnabled.Value)
             foreach (var fill in ownedFurnaceLights) if (fill && fill.enabled) fill.enabled = false;
         activeIndicators.Clear();
+        if (lightingEnabled && playerCamera && playerCamera.isActiveAndEnabled
+            && (bounceEnabled.Value || mushroomStrength.Value > 0f || caveGlowStrength.Value > 0f))
+            DiscoverEmitters();
 
-        if ((Allows(BenchmarkMode.Indicators) || Allows(BenchmarkMode.Emissive)) && bounceEnabled.Value && playerCamera && playerCamera.isActiveAndEnabled)
+        if (lightingEnabled && bounceEnabled.Value && playerCamera && playerCamera.isActiveAndEnabled)
         {
             var origin = playerCamera.transform.position;
             var viewPlanes = GeometryUtility.CalculateFrustumPlanes(playerCamera);
             float viewDistanceSquared = playerCamera.farClipPlane * playerCamera.farClipPlane;
-            DiscoverEmitters();
 
             emissionSources.Clear();
             indicatorSources.Clear();
@@ -680,7 +730,8 @@ public sealed class MineScreenLighting : BaseUnityPlugin
             var manager = Singleton<BuildingManager>.Instance;
             foreach (var renderer in knownEmitters)
             {
-                if (!renderer || !renderer.enabled || !renderer.gameObject.activeInHierarchy || liquidRenderers.Contains(renderer) || machineStatus.ContainsKey(renderer)) continue;
+                if (!renderer || !renderer.enabled || !renderer.gameObject.activeInHierarchy || liquidRenderers.Contains(renderer)
+                    || machineStatus.ContainsKey(renderer) || (renderer is MeshRenderer && caveGlowSources.ContainsKey((MeshRenderer)renderer))) continue;
                 var bounds = renderer.bounds;
                 float distance = (bounds.center - origin).sqrMagnitude;
 
@@ -725,7 +776,6 @@ public sealed class MineScreenLighting : BaseUnityPlugin
                 KeepClosest(emissionSources, source, emitterLights.Length);
             }
 
-            if (Allows(BenchmarkMode.Emissive))
             foreach (var source in emissionSources)
             {
                 var position = source.Renderer.bounds.center;
@@ -739,7 +789,7 @@ public sealed class MineScreenLighting : BaseUnityPlugin
                 fill.enabled = true;
             }
         }
-        if (Allows(BenchmarkMode.Indicators) && bounceEnabled.Value && playerCamera && playerCamera.isActiveAndEnabled
+        if (lightingEnabled && bounceEnabled.Value && playerCamera && playerCamera.isActiveAndEnabled
             && indicatorStrength.Value > 0f)
         {
             GeometryUtility.CalculateFrustumPlanes(playerCamera, indicatorViewPlanes);
@@ -805,6 +855,294 @@ public sealed class MineScreenLighting : BaseUnityPlugin
         return castShadows
             ? ~LayerMask.GetMask("UI", "BuildingGhost", "ViewModel")
             : playerCamera.cullingMask & ~LayerMask.GetMask("UI", "BuildingGhost", "Player", "ViewModel");
+    }
+
+    private bool UpdateNaturalLights(bool enabled)
+    {
+        bool active = false;
+        float mushrooms = enabled ? mushroomStrength.Value : 0f;
+        float caveGlow = enabled ? caveGlowStrength.Value : 0f;
+        if (mushrooms > 0f || caveGlow > 0f) GeometryUtility.CalculateFrustumPlanes(playerCamera, caveGlowViewPlanes);
+        foreach (var entry in caveGlowSources)
+        {
+            var renderer = entry.Key;
+            var source = entry.Value;
+            var fill = source.Fill;
+            bool mushroom = source.Kind == CaveGlowKind.Mushroom;
+            bool berry = source.Kind == CaveGlowKind.Berry;
+            float strength = mushroom ? mushrooms : caveGlow;
+            if (strength > 0f && renderer && renderer.enabled && renderer.gameObject.activeInHierarchy)
+            {
+                var bounds = renderer.bounds;
+                float size = bounds.extents.magnitude;
+                float reach;
+                Vector3 position;
+                if (mushroom)
+                {
+                    reach = Mathf.Clamp(1.1f + size * 4.2f, 1.4f, 3.1f);
+                    position = bounds.center + Vector3.up * (bounds.extents.y + 0.04f);
+                    strength *= Mathf.Clamp(size / 0.32f, 0.22f, 1f);
+                }
+                else if (berry)
+                {
+                    reach = Mathf.Clamp(2.6f + size * 1.45f, 3.6f, 5.6f);
+                    position = bounds.center - Vector3.up * Mathf.Min(bounds.extents.y * 0.2f, 0.3f);
+                    strength *= 3f;
+                }
+                else
+                {
+                    reach = Mathf.Clamp(1.25f + size * 1.45f, 2f, 3.2f);
+                    position = bounds.center + Vector3.up * (bounds.extents.y + 0.08f);
+                    strength *= 0.7f;
+                }
+                bool needsBerrySample = berry && (!fill || fill.transform.position != position);
+                float visibleReach = needsBerrySample ? reach * BerryMaxRangeScale : berry ? fill.range : reach;
+                if (GeometryUtility.TestPlanesAABB(caveGlowViewPlanes, new Bounds(position, Vector3.one * (2f * visibleReach + 0.75f))))
+                {
+                    if (!fill)
+                    {
+                        source.Fill = fill = CreateFillLight();
+                        fill.name = "Immersive Lighting - " + source.Kind + " Glow";
+                        fill.cullingMask = EmitterLightMask(true);
+                        fill.color = source.Color;
+                        ConfigureEmitterShadows(fill, true);
+                        if (berry) fill.shadows = LightShadows.Soft;
+                        fill.shadowCustomResolution = 128;
+                        fill.shadowNearPlane = 0.05f;
+                        ownedNaturalLights.Add(fill);
+                    }
+                    if (berry) reach = needsBerrySample ? FindBerryLightRange(position, reach) : fill.range;
+                    if (fill.transform.position != position) fill.transform.position = position;
+                    if (fill.range != reach) fill.range = reach;
+                    if (fill.intensity != strength) fill.intensity = strength;
+                    if (!fill.enabled) fill.enabled = true;
+                    active = true;
+                    continue;
+                }
+            }
+            if (fill && fill.enabled) fill.enabled = false;
+        }
+
+        bool useSkylights = enabled && skylightStrength.Value > 0f;
+        if (useSkylights && skylightsDirty) DiscoverSkylights();
+        foreach (var entry in skylights)
+        {
+            var original = entry.Key;
+            var beam = entry.Value;
+            if (!beam) continue;
+            bool on = useSkylights && original && original.isActiveAndEnabled && original.intensity > 0f;
+            if (beam.enabled != on) beam.enabled = on;
+            if (!on) continue;
+            float power = GetOriginalLampIntensity(original);
+            // Short baked shafts use strong source intensities to compensate for their lightmap falloff.
+            if (original.range < 55f) power = Mathf.Min(power, 2f);
+            float depth = Mathf.InverseLerp(23f, 49f, beam.range);
+            float intensity = power * skylightStrength.Value * Mathf.SmoothStep(SkylightIntensityScale, DeepSkylightIntensityScale, depth);
+            if (beam.intensity != intensity) beam.intensity = intensity;
+            active = true;
+        }
+        return active;
+    }
+
+    private static float FindBerryLightRange(Vector3 position, float nominalReach)
+    {
+        const int rayCount = 18;
+        const float goldenAngle = 2.3999632f;
+        float farthest = 0f;
+        CombinedHit hit;
+        if (CastCaveLightRay(position, Vector3.down, nominalReach, out hit)) farthest = hit.distance;
+
+        // Sample all around the vine. A close ceiling on one ray should not shorten the glow below it.
+        for (int index = 0; index < rayCount; index++)
+        {
+            float y = 1f - 2f * (index + 0.5f) / rayCount;
+            float radius = Mathf.Sqrt(1f - y * y);
+            float angle = index * goldenAngle;
+            var direction = new Vector3(radius * Mathf.Cos(angle), y, radius * Mathf.Sin(angle));
+            if (CastCaveLightRay(position, direction, nominalReach, out hit))
+                farthest = Mathf.Max(farthest, hit.distance);
+        }
+
+        return Mathf.Clamp(farthest * 1.25f, nominalReach, nominalReach * BerryMaxRangeScale);
+    }
+
+    private void DiscoverSkylights()
+    {
+        skylightsDirty = false;
+        foreach (var source in FindObjectsByType<Light>(FindObjectsInactive.Include, FindObjectsSortMode.None))
+        {
+            var baking = source.bakingOutput;
+            // All downward-facing baked spots in the installed cave scenes are daylight shafts.
+            if (source.type != LightType.Spot || !baking.isBaked || baking.lightmapBakeType != LightmapBakeType.Baked
+                || source.transform.forward.y > -0.8f || skylights.ContainsKey(source)) continue;
+            var node = new GameObject("Immersive Lighting - Cave Skylight");
+            node.transform.SetParent(source.transform, false);
+            var beam = node.AddComponent<Light>();
+            beam.enabled = false;
+            beam.type = LightType.Spot;
+            beam.renderMode = LightRenderMode.ForcePixel;
+            beam.color = source.color;
+            beam.useColorTemperature = source.useColorTemperature;
+            beam.colorTemperature = source.colorTemperature;
+            beam.cullingMask = source.cullingMask & EmitterLightMask(true);
+            beam.cookie = source.cookie;
+            AimSkylightBeam(source, beam);
+            beam.shadows = LightShadows.Soft;
+            bool deepBeam = beam.range >= 35f;
+            beam.shadowCustomResolution = deepBeam ? 1024 : 512;
+            beam.shadowStrength = 1f;
+            beam.shadowBias = deepBeam ? 0.015f : 0.03f;
+            beam.shadowNormalBias = deepBeam ? 0.05f : 0.10f;
+            beam.useViewFrustumForShadowCasterCull = false;
+            skylights.Add(source, beam);
+            ownedNaturalLights.Add(beam);
+        }
+    }
+
+    private static void AimSkylightBeam(Light source, Light beam)
+    {
+        var position = source.transform.position;
+        var direction = source.transform.forward;
+        CombinedHit center;
+        bool hasCenter = CastCaveLightRay(position, direction, source.range, out center) && center.distance >= 4f;
+        float landingDistance = hasCenter ? center.distance : 0f;
+        if (!hasCenter || !IsSkylightLanding(center))
+        {
+            Vector3 floorDirection;
+            float floorDistance;
+            if (FindSkylightFloor(source, out floorDirection, out floorDistance))
+            {
+                direction = floorDirection;
+                landingDistance = floorDistance;
+            }
+        }
+
+        // Follow an unobstructed ray into the opening. This keeps the real-time shadow close enough to resolve.
+        const float heightAboveFloor = 11f;
+        float advance = Mathf.Max(0f, landingDistance - heightAboveFloor);
+        var beamOrigin = position + direction * advance;
+        if (landingDistance > 0f)
+        {
+            var landing = position + direction * landingDistance;
+            beamOrigin = OffsetSkylightOrigin(source, beamOrigin, landing);
+            direction = (landing - beamOrigin).normalized;
+        }
+        beam.transform.SetPositionAndRotation(beamOrigin, Quaternion.LookRotation(direction, source.transform.up));
+        beam.spotAngle = Mathf.Min(source.spotAngle, source.range <= 55f ? 78f : 64f);
+        beam.range = FindSkylightRange(beam, source.range);
+    }
+
+    private static float FindSkylightRange(Light beam, float authoredRange)
+    {
+        var origin = beam.transform;
+        float coneRadius = Mathf.Tan(beam.spotAngle * Mathf.Deg2Rad * 0.5f);
+        const int rings = 5;
+        const int raysPerRing = 24;
+        float farthest = 0f;
+        CombinedHit hit;
+        if (CastCaveLightRay(origin.position, origin.forward, authoredRange, out hit)) farthest = hit.distance;
+
+        // Each ray stops at an occluder. Other rays can pass it and reach the floor below.
+        for (int ring = 1; ring <= rings; ring++)
+        for (int side = 0; side < raysPerRing; side++)
+        {
+            float angle = (side + (ring % 2) * 0.5f) * (2f * Mathf.PI / raysPerRing);
+            var offset = origin.right * Mathf.Cos(angle) + origin.up * Mathf.Sin(angle);
+            var direction = origin.forward + offset * (coneRadius * ring / rings);
+            if (CastCaveLightRay(origin.position, direction, authoredRange, out hit))
+                farthest = Mathf.Max(farthest, hit.distance);
+        }
+        // Short shafts can reach their floor near the end of the authored cone. Leave room for
+        // direct light to fall off past that surface without searching outside the original range.
+        float maximum = authoredRange < 55f ? authoredRange * 1.35f : authoredRange;
+        return farthest > 0f ? Mathf.Min(maximum, farthest * 1.65f) : authoredRange;
+    }
+
+    private static Vector3 OffsetSkylightOrigin(Light source, Vector3 beamOrigin, Vector3 landing)
+    {
+        var opening = source.transform;
+        var right = Vector3.ProjectOnPlane(opening.right, Vector3.up).normalized;
+        var cross = Vector3.Cross(right, Vector3.up);
+        float offsetDistance = Mathf.Min(4.5f, Mathf.Max(0f, beamOrigin.y - landing.y) * 0.42f);
+        float openingCone = Mathf.Cos(source.spotAngle * Mathf.Deg2Rad * 0.5f);
+        if (offsetDistance < 0.3f) return beamOrigin;
+
+        // Leave a slight angle to the daylight so the miner's shadow extends past their feet in first person.
+        for (int step = 2; step >= 1; step--)
+        for (int side = 0; side < 8; side++)
+        {
+            float angle = (side + 0.5f) * Mathf.PI * 0.25f;
+            var offset = right * Mathf.Cos(angle) + cross * Mathf.Sin(angle);
+            var candidate = beamOrigin + offset * (offsetDistance * step * 0.5f);
+            var shaft = candidate - opening.position;
+            if (Vector3.Dot(shaft.normalized, opening.forward) < openingCone) continue;
+            if (!ClearSkylightPath(opening.position, candidate, 0.05f)) continue;
+            if (ClearSkylightPath(candidate, landing, 0.2f)) return candidate;
+        }
+        return beamOrigin;
+    }
+
+    private static bool ClearSkylightPath(Vector3 start, Vector3 end, float endpointPadding)
+    {
+        var span = end - start;
+        float distance = span.magnitude - endpointPadding;
+        CombinedHit hit;
+        return distance <= 0f || !CastCaveLightRay(start, span, distance, out hit);
+    }
+
+    private static bool FindSkylightFloor(Light source, out Vector3 direction, out float distance)
+    {
+        var origin = source.transform;
+        float spread = Mathf.Min(0.36f, Mathf.Tan(source.spotAngle * Mathf.Deg2Rad * 0.5f) * 0.65f);
+        for (int ring = 1; ring <= 2; ring++)
+        for (int side = 0; side < 8; side++)
+        {
+            float angle = side * (Mathf.PI * 0.25f);
+            var offset = origin.right * Mathf.Cos(angle) + origin.up * Mathf.Sin(angle);
+            var ray = (origin.forward + offset * (spread * 0.5f * ring)).normalized;
+            CombinedHit hit;
+            if (!CastCaveLightRay(origin.position, ray, source.range, out hit) || !IsSkylightLanding(hit)) continue;
+            direction = ray;
+            distance = hit.distance;
+            return true;
+        }
+        direction = origin.forward;
+        distance = 0f;
+        return false;
+    }
+
+    private static bool IsSkylightLanding(CombinedHit hit)
+    {
+        return hit.distance >= 4f && hit.normal.y >= 0.35f;
+    }
+
+    private static bool CastCaveLightRay(Vector3 start, Vector3 direction, float range, out CombinedHit hit)
+    {
+        return CombinedPhysics.Raycast(start, direction, out hit, range, Physics.DefaultRaycastLayers,
+            false, null, IsCaveLightOccluder);
+    }
+
+    private static bool IsCaveLightOccluder(GameObject item)
+    {
+        // RoofCollider caps the playable area for physics but has no visible surface to cast a shadow.
+        return item && item.name.IndexOf("RoofCollider", System.StringComparison.OrdinalIgnoreCase) < 0;
+    }
+
+    private void ClearNaturalLights()
+    {
+        foreach (var light in ownedNaturalLights)
+        {
+            if (!light) continue;
+            light.enabled = false;
+            Destroy(light.gameObject);
+        }
+        ownedNaturalLights.Clear();
+        caveGlowSources.Clear();
+        caveGlowColors.Clear();
+        skylights.Clear();
+        skylightsDirty = true;
+        rendererScan = null;
+        nextEmitterScan = 0f;
     }
 
     private static void ConfigureEmitterShadows(Light fill, bool enabled)
@@ -908,7 +1246,7 @@ public sealed class MineScreenLighting : BaseUnityPlugin
             break;
         }
         bool processing = frame.Processing;
-        bool enabled = Allows(BenchmarkMode.Emissive) && bounceEnabled.Value && playerCamera
+        bool enabled = lightingEnabled && bounceEnabled.Value && playerCamera
             && plane.gameObject.activeInHierarchy
             && processing;
         if (!enabled)
@@ -1057,6 +1395,19 @@ public sealed class MineScreenLighting : BaseUnityPlugin
                 indicatorLocalPositions.Remove(stale);
             }
 
+            removedCaveGlowSources.Clear();
+            foreach (var entry in caveGlowSources)
+            {
+                if (entry.Key) continue;
+                removedCaveGlowSources.Add(entry.Key);
+                var fill = entry.Value.Fill;
+                if (!fill) continue;
+                fill.enabled = false;
+                ownedNaturalLights.Remove(fill);
+                Destroy(fill.gameObject);
+            }
+            foreach (var stale in removedCaveGlowSources) caveGlowSources.Remove(stale);
+
             minerIndicators.Clear();
             foreach (var miner in FindObjectsByType<AutoMiner>(FindObjectsSortMode.None))
             {
@@ -1078,6 +1429,7 @@ public sealed class MineScreenLighting : BaseUnityPlugin
 
             emitterMaterials.Clear();
             renderer.GetSharedMaterials(emitterMaterials);
+            if (caveGlowSources.ContainsKey(renderer) || RegisterCaveGlow(renderer)) continue;
             bool emits = false;
             foreach (var material in emitterMaterials)
             {
@@ -1105,25 +1457,109 @@ public sealed class MineScreenLighting : BaseUnityPlugin
         nextEmitterScan = Time.unscaledTime + 0.5f;
     }
 
+    private bool RegisterCaveGlow(MeshRenderer renderer)
+    {
+        foreach (var material in emitterMaterials)
+        {
+            if (!material || !material.HasColor(EmissionColor)
+                || material.GetColor(EmissionColor).maxColorComponent < 0.35f) continue;
+            var name = material.name;
+            var comparison = System.StringComparison.OrdinalIgnoreCase;
+            CaveGlowKind kind;
+            if (name.StartsWith("Mushroom", comparison) || name.StartsWith("Glowingshrooms", comparison))
+                kind = CaveGlowKind.Mushroom;
+            else if (name.StartsWith("Berries", comparison))
+                kind = CaveGlowKind.Berry;
+            else if (name.StartsWith("NewDiamondOre", comparison))
+                kind = CaveGlowKind.Diamond;
+            else
+                continue;
+
+            Color color;
+            if (!caveGlowColors.TryGetValue(material, out color))
+            {
+                color = SampleCaveGlowColor(material, kind == CaveGlowKind.Mushroom);
+                caveGlowColors.Add(material, color);
+            }
+            caveGlowSources.Add(renderer, new CaveGlowSource { Kind = kind, Color = color });
+            return true;
+        }
+        return false;
+    }
+
+    private static Color SampleCaveGlowColor(Material material, bool useAlbedoFallback)
+    {
+        var tint = material.GetColor(EmissionColor);
+        var texture = material.HasProperty("_EmissionMap") ? material.GetTexture("_EmissionMap") : null;
+        if (!texture && useAlbedoFallback) texture = material.mainTexture;
+        if (texture)
+        {
+            var sample = new Texture2D(32, 32, TextureFormat.RGBA32, false, true);
+            try
+            {
+                var sum = Color.black;
+                foreach (var pixel in ReadTexturePixels(texture, sample))
+                {
+                    var color = (Color)pixel;
+                    float brightness = color.maxColorComponent;
+                    sum += color * (brightness * brightness * color.a);
+                }
+                if (sum.maxColorComponent > 0f) tint *= (sum / sum.maxColorComponent).gamma;
+            }
+            finally { Destroy(sample); }
+        }
+        if (tint.maxColorComponent <= 0f) return new Color(1f, 0.74f, 0.35f);
+        var normalized = tint / tint.maxColorComponent;
+        normalized.a = 1f;
+        return normalized;
+    }
+
     private struct LampIntensity
     {
         public float Original;
         public float Applied;
+        public int ScanFrame;
     }
 
     private readonly Dictionary<Light, LampIntensity> adjustedLamps = new Dictionary<Light, LampIntensity>();
+    private readonly List<Light> untrackedWorldLamps = new List<Light>();
     private ConfigEntry<float> lampGain;
     private float noticeUntil;
+
+    private float GetOriginalLampIntensity(Light lamp)
+    {
+        float current = lamp.intensity;
+        LampIntensity adjusted;
+        return adjustedLamps.TryGetValue(lamp, out adjusted) && Mathf.Approximately(current, adjusted.Applied)
+            ? adjusted.Original : current;
+    }
+
+    private void RestoreUntrackedWorldLamps(int scanFrame)
+    {
+        foreach (var entry in adjustedLamps)
+        {
+            if (entry.Value.ScanFrame == scanFrame) continue;
+            RestoreWorldLamp(entry.Key, entry.Value);
+            untrackedWorldLamps.Add(entry.Key);
+        }
+        foreach (var lamp in untrackedWorldLamps) adjustedLamps.Remove(lamp);
+        untrackedWorldLamps.Clear();
+    }
 
     private void RestoreWorldLamps()
     {
         foreach (var entry in adjustedLamps)
-            if (entry.Key && Mathf.Approximately(entry.Key.intensity, entry.Value.Applied))
-                entry.Key.intensity = entry.Value.Original;
+            RestoreWorldLamp(entry.Key, entry.Value);
         adjustedLamps.Clear();
     }
 
-    private void ShowToggleNotice(string message = null)
+    private static void RestoreWorldLamp(Light lamp, LampIntensity adjusted)
+    {
+        if (lamp && Mathf.Approximately(lamp.intensity, adjusted.Applied))
+            lamp.intensity = adjusted.Original;
+    }
+
+    private void ShowToggleNotice()
     {
         if (!toggleCanvas)
         {
@@ -1160,7 +1596,7 @@ public sealed class MineScreenLighting : BaseUnityPlugin
             toggleLabel.raycastTarget = false;
         }
 
-        toggleLabel.text = message ?? (lightingEnabled ? "Immersive Lighting  ON" : "Immersive Lighting  OFF");
+        toggleLabel.text = lightingEnabled ? "Immersive Lighting  ON" : "Immersive Lighting  OFF";
         toggleLabel.color = lightingEnabled ? new Color(0.66f, 1f, 0.78f) : Color.white;
         toggleCanvas.enabled = true;
         noticeUntil = Time.unscaledTime + 2.5f;
@@ -1170,7 +1606,7 @@ public sealed class MineScreenLighting : BaseUnityPlugin
     {
         Light worldLight = null;
         Light viewLight = null;
-        var source = Allows(BenchmarkMode.Lamps) && replaceFlashlight.Value && playerCamera
+        var source = lightingEnabled && replaceFlashlight.Value && playerCamera
             && playerCamera.isActiveAndEnabled && activePlayer && activePlayer.isActiveAndEnabled
             ? GetFlashlight(activePlayer, out worldLight, out viewLight) : null;
         if (!source)
@@ -1269,7 +1705,7 @@ public sealed class MineScreenLighting : BaseUnityPlugin
             wrapMode = TextureWrapMode.Clamp,
             filterMode = FilterMode.Bilinear
         };
-        var pixels = source ? ReadFlashlightCookie(source, mask) : new Color32[size * size];
+        var pixels = source ? ReadTexturePixels(source, mask) : new Color32[size * size];
         for (int y = 0; y < size; y++)
         for (int x = 0; x < size; x++)
         {
@@ -1287,7 +1723,7 @@ public sealed class MineScreenLighting : BaseUnityPlugin
         return mask;
     }
 
-    private static Color32[] ReadFlashlightCookie(Texture source, Texture2D destination)
+    private static Color32[] ReadTexturePixels(Texture source, Texture2D destination)
     {
         var previous = RenderTexture.active;
         var target = RenderTexture.GetTemporary(destination.width, destination.height, 0,
@@ -1320,7 +1756,7 @@ public sealed class MineScreenLighting : BaseUnityPlugin
 
     private void UpdateHeldLanternShadows()
     {
-        var tool = Allows(BenchmarkMode.Lamps) && pointLampShadows.Value && activePlayer && activePlayer.Inventory
+        var tool = lightingEnabled && pointLampShadows.Value && activePlayer && activePlayer.Inventory
             ? activePlayer.Inventory.ActiveTool : null;
         var lantern = tool && tool.SavableObjectID == SavableObjectID.Lantern ? tool.GetComponentInChildren<Light>() : null;
         if (lantern && (!lantern.isActiveAndEnabled || lantern.type != LightType.Point)) lantern = null;
@@ -1484,7 +1920,7 @@ public sealed class MineScreenLighting : BaseUnityPlugin
             playerShadow = null;
             shadowPlayer = activePlayer;
         }
-        if (!lightingEnabled || benchmark != BenchmarkMode.Normal || !animatedPlayerShadow.Value
+        if (!lightingEnabled || !animatedPlayerShadow.Value
             || !activePlayer || !activePlayer.isActiveAndEnabled || !activePlayer.CharacterModel)
         {
             if (playerShadow != null) playerShadow.SetActive(false);
@@ -1499,6 +1935,8 @@ public sealed class MineScreenLighting : BaseUnityPlugin
 
     private void OnDestroy()
     {
+        ClearConveyorProbeVolumes();
+        ClearNaturalLights();
         RestoreHeldLanternShadows();
         SetReplacedFlashlight(null);
         RestrictViewFlashlight(null);
@@ -1554,7 +1992,7 @@ public sealed class MineScreenLighting : BaseUnityPlugin
     {
         private static void Postfix(PostProcessLayer postProcessLayer, Camera camera)
         {
-            if (!Allows(BenchmarkMode.Post) || (!effectEnabled.Value && !glowEnabled.Value && !reflectionEnabled.Value) || !camera || camera == playerCamera || !camera.GetComponentInParent<PlayerController>()) return;
+            if (!lightingEnabled || (!effectEnabled.Value && !glowEnabled.Value && !reflectionEnabled.Value) || !camera || camera == playerCamera || !camera.GetComponentInParent<PlayerController>()) return;
             if (effectEnabled.Value)
                 Apply(postProcessLayer.GetSettings<AmbientOcclusion>(), intensity.Value, radius.Value);
             if (glowEnabled.Value)
@@ -1804,3 +2242,4 @@ internal sealed class MinerShadowAvatar : System.IDisposable
         Object.Destroy(material);
     }
 }
+
